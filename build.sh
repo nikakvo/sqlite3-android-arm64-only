@@ -757,6 +757,14 @@ else
         t_sql "diskused()"          "1" \
               "CREATE TABLE a(x); INSERT INTO a VALUES(1); SELECT diskused('main') LIKE '%Pages in the database%';"
     fi
+    if [ "$(printf '%s\n' "$SQLITE_VERSION" | awk -F. '{print $1 * 1000000 + $2 * 1000 + $3}')" -ge 3055000 ]; then
+        t_sql "capable() (CLI)"     "1|0" "SELECT capable('fts5') || '|' || capable('nonsense');"
+        t_sql "ctes limit enforced" "Parse error near line 2: too many CTEs" \
+              ".limit ctes 1
+WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b;"
+        t_sql ".safe blocks .shell" "line 2: cannot run .shell in safe mode" ".safe
+.shell echo x"
+    fi
     if [ "$WITH_UPDATE_LIMIT" = "1" ]; then
         t_sql "DELETE ... LIMIT" "2,3" \
               "CREATE TABLE a(x); INSERT INTO a VALUES(1),(2),(3); DELETE FROM a ORDER BY x LIMIT 1; SELECT group_concat(x) FROM a;"
@@ -912,7 +920,9 @@ if [ -n "$INSTALL_DIR" ]; then
         fi
 
         # The WebUI help page carries no version number, so nothing to update there.
-        warn "Add a CHANGELOG entry for $NEW_VER"
+        if ! grep -q "^## SQLite ${NEW_VER#v}\$" "$INSTALL_DIR/CHANGELOG.md" 2>/dev/null; then
+            warn "Add a CHANGELOG entry for $NEW_VER"
+        fi
     fi
 
     if [ "$MAKE_ZIP" = "1" ]; then

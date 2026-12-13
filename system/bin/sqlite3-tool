@@ -3,7 +3,7 @@
 # Part of nikakvo/sqlite3-android-arm64-only
 # Usage: sqlite3-tool <command> [args...]
 
-VERSION="2.5"
+VERSION="2.6"
 
 # Overridable so the script can be tested against any sqlite3 build.
 SQLITE3="${SQLITE3_BIN:-/system/bin/sqlite3.real}"
@@ -105,6 +105,12 @@ file_size() {
     esac
 }
 
+# clean_err <text> - drop the shell's "Error in 6th command line argument: "
+# prefix: the argument number is internal to this script, not the user's.
+clean_err() {
+    printf '%s\n' "$1" | sed 's/^[A-Za-z ]*rror in [0-9][0-9]*[a-z][a-z] command line argument: //'
+}
+
 # ── Integrity checks and Android's collations ─────────────────────────────────
 # Android's own SQLite library adds the collations LOCALIZED, UNICODE and
 # PHONEBOOK, and many databases have indexes that use them (contacts2.db,
@@ -128,6 +134,7 @@ run_check() {
     CHECK_SKIP=""; CHECK_DONE=0; CHECK_ALL=0
     CHECK_OUT=$("$SQLITE3" -init /dev/null -cmd ".timeout $BUSY_MS" "$_cdb" "PRAGMA $_cp;" 2>&1)
     _crc=$?
+    CHECK_OUT=$(clean_err "$CHECK_OUT")
     if [ "$_crc" -eq 0 ]; then
         if [ "$CHECK_OUT" = "ok" ]; then CHECK_STATE=ok; else CHECK_STATE=fail; fi
         return 0
@@ -222,6 +229,7 @@ ${W}Maintain:${N}
 ${W}Move data:${N}
   ${G}backup${N}          <db> <dest>       Online backup (safe on a live database)
   ${G}restore${N}         <backup> <dest>   Restore from a backup
+  ${G}recover${N}         <db> <dest>       Rescue what is readable from a damaged database
 
 ${W}Build:${N}
   ${G}compile-options${N} [filter]          Show how this sqlite3 was compiled
@@ -236,6 +244,7 @@ ${W}Examples:${N}
   sqlite3-tool backup /data/data/com.example/databases/app.db /sdcard/app.db
   sqlite3-tool biggest /sdcard/big.db 10
   sqlite3-tool diskused /sdcard/big.db
+  sqlite3-tool recover /sdcard/broken.db /sdcard/rescued.db
   sqlite3-tool compile-options FTS
 
 EOF
@@ -256,7 +265,7 @@ case "$CMD" in
     *) case "$DB" in -*) DB="./$DB" ;; esac ;;
 esac
 case "$CMD" in
-    backup | restore) case "$ARG3" in -*) ARG3="./$ARG3" ;; esac ;;
+    backup | restore | recover) case "$ARG3" in -*) ARG3="./$ARG3" ;; esac ;;
 esac
 
 need_db() {
@@ -329,16 +338,19 @@ cmd_tables() {
 # per table, so every other table is still counted and a failed one shows "?".
 row_counts() {
     _u=$(sq "$DB" "SELECT group_concat('SELECT count(*), ' || quote(name) || ' FROM \"' || replace(name, '\"', '\"\"') || '\"', ' UNION ALL ') FROM (SELECT name FROM sqlite_master WHERE type='table' ORDER BY name);")
-    _c=""
-    [ -n "$_u" ] && _c=$(sq "$DB" "$_u;")
-    if [ -n "$_c" ]; then
+    # The fast path counts only if it ran to the end: on a damaged database
+    # it prints the tables before the broken one and then fails, and 2.6
+    # took that partial output, so every later table showed "?".
+    _nt=$(sq "$DB" "SELECT count(*) FROM sqlite_master WHERE type='table';")
+    if [ -n "$_u" ] && _c=$(sq "$DB" "$_u;") && [ -n "$_c" ] \
+       && [ "$(printf '%s\n' "$_c" | wc -l | tr -d ' ')" = "$_nt" ]; then
         printf '%s\n' "$_c"
         return 0
     fi
     sq "$DB" "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;" |
     while IFS= read -r _t; do
         [ -n "$_t" ] || continue
-        _n=$(sq "$DB" "SELECT count(*) FROM $(qident "$_t");")
+        _n=$(sq "$DB" "SELECT count(*) FROM $(qident "$_t");") || _n=""
         printf '%s|%s\n' "${_n:-?}" "$_t"
     done
 }
@@ -430,7 +442,7 @@ cmd_diskused() {
             err "This sqlite3 has no .diskused (needs SQLite 3.54.0 or newer) - use: sqlite3-tool biggest"
             exit 1 ;;
         *)
-            err "diskused failed${OUT:+: $OUT}"
+            err "diskused failed${OUT:+: $(clean_err "$OUT")}"
             exit 1 ;;
     esac
     [ "$RC" -eq 0 ] || { printf '%s\n' "$OUT"; exit 1; }
@@ -610,6 +622,171 @@ cmd_restore() {
     esac
 }
 
+# .recover reads every page it can still parse, also from a database that
+# integrity_check calls corrupt, and writes SQL that rebuilds the content into
+# a new file. Rows it cannot place in their table go to a "lost_and_found"
+# table. The source is opened read-only and never changed; the result is built
+# in a temporary file next to the destination and only moved into place once
+# it passes integrity_check. The rebuild runs in safe mode (-safe): the SQL
+# comes from a damaged file, so it may not run .shell, ATTACH or the like.
+# SQLite 3.55.0 also starts the .recover output with ".safe" itself.
+#
+# Foreign keys are switched off for the rebuild BEFORE the script starts. This
+# build has foreign keys on by default, and the "PRAGMA foreign_keys = off" in
+# the .recover script comes after its BEGIN, where it does nothing: every row
+# whose parent table is missing in the copy was rejected. Android databases
+# have such parents (contacts2.db: data -> mimetype / package, and
+# raw_contacts, which cannot be rebuilt here), so 2.6 silently lost them.
+#
+# Exit status: 0 complete copy, 1 nothing written, 2 copy written but
+# incomplete (tables, rows or other objects missing, or statements failed).
+cmd_recover() {
+    need_db
+    [ -n "$ARG3" ] || { err "Usage: sqlite3-tool recover <damaged db> <new db>"; exit 1; }
+    DEST="$ARG3"
+    [ -d "$DEST" ] && DEST="${DEST%/}/$(basename "$DB")"
+    if [ -e "$DEST" ] && [ "$DB" -ef "$DEST" ]; then
+        err "Source and destination are the same file: $DEST"
+        exit 1
+    fi
+    # Never overwrite: the destination may be the only other copy there is.
+    if [ -e "$DEST" ]; then
+        err "Destination already exists, not overwriting it: $DEST"
+        exit 1
+    fi
+    [ "$(file_size "$DB")" != "0" ] || { err "Empty file, nothing to recover: $DB"; exit 1; }
+
+    info "Recovering: $DB -> $DEST"
+    TMP="${DEST}.sqlite3-tool-$$.tmp"
+    _rerr="${TMP}.rerr"; _werr="${TMP}.werr"
+    rm -f "$TMP" "$_rerr" "$_werr"
+    { echo 'PRAGMA foreign_keys=OFF;'
+      "$SQLITE3" -init /dev/null -readonly -cmd ".timeout $BUSY_MS" "$DB" ".recover" 2> "$_rerr"
+    } | "$SQLITE3" -init /dev/null -batch -safe "$TMP" > /dev/null 2> "$_werr"
+    _rmsg=$(clean_err "$(head -n 5 "$_rerr" 2>/dev/null)")
+    # Statements of the rebuild that failed ("Parse error near line N: ...",
+    # "Runtime error near line N: ..."); the context lines are not counted.
+    _wbad=$(grep -c 'rror near line ' "$_werr" 2>/dev/null)
+    case "$_wbad" in '' | *[!0-9]*) _wbad=0 ;; esac
+    _wmsg=$(grep 'rror near line ' "$_werr" 2>/dev/null | sed 's/^.*rror near line [0-9]*: //' | sort | uniq -c | sort -rn | head -n 5)
+    rm -f "$_rerr" "$_werr"
+    if [ ! -s "$TMP" ]; then
+        err "Nothing could be recovered from $DB${_rmsg:+: $_rmsg}"
+        exit 1
+    fi
+
+    run_check "$TMP" integrity_check
+    case "$CHECK_STATE" in
+        ok | partial) ;;
+        *)
+            err "The recovered database failed its integrity check - nothing written to $DEST:"
+            printf '%s\n' "$CHECK_OUT" | head -n 10
+            exit 1 ;;
+    esac
+    mv -f "$TMP" "$DEST" || { err "Could not move the result into place: $DEST"; exit 1; }
+    info "Written: $DEST ($(human "$(file_size "$DEST")"))"
+
+    # Row counts of both. A table of the source that cannot be counted (damaged,
+    # or its index needs an Android collation) shows "?" and is not compared.
+    _odb="$DB"
+    _src=$(row_counts)
+    DB="$DEST"; _dst=$(row_counts)
+    DB="$_odb"
+    LOSS=0
+    _short=""; _uncounted=""
+    printf "\n  %-40s %10s %10s\n" "TABLE" "COPY" "SOURCE"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        _t="${line#*"|"}"; _n="${line%%"|"*}"
+        _sn="?"
+        while IFS= read -r _sl; do
+            [ "${_sl#*"|"}" = "$_t" ] && { _sn="${_sl%%"|"*}"; break; }
+        done << END_SRC
+$_src
+END_SRC
+        [ "$_t" = "lost_and_found" ] && [ "$_sn" = "?" ] && _sn="-"
+        printf "  %-40s %10s %10s\n" "$_t" "$_n" "$_sn"
+        case "$_n" in '' | *[!0-9]*) _n="" ;; esac
+        case "$_sn" in
+            '' | *[!0-9]* | -) [ "$_t" = "lost_and_found" ] || _uncounted="${_uncounted:+$_uncounted, }$_t" ;;
+            *) if [ -n "$_n" ] && [ "$_n" -lt "$_sn" ]; then
+                   LOSS=1; _short="${_short:+$_short, }$_t ($_n of $_sn rows)"
+               fi ;;
+        esac
+    done << END_DST
+$_dst
+END_DST
+    printf "\n"
+
+    # What the source names that the copy does not have.
+    _old=$(sq "$DB" "SELECT type || ' ' || name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1;")
+    _new=$(sq "$DEST" "SELECT type || ' ' || name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1;")
+    _coll=$(sq "$DB" "SELECT type || ' ' || name FROM sqlite_master WHERE sql LIKE '%COLLATE%' AND (sql LIKE '%LOCALIZED%' OR sql LIKE '%UNICODE%' OR sql LIKE '%PHONEBOOK%');")
+    _mtab=""; _mother=""
+    while IFS= read -r _l; do
+        [ -n "$_l" ] || continue
+        case "$NL$_new$NL" in *"$NL$_l$NL"*) continue ;; esac
+        _why=""
+        case "$NL$_coll$NL" in *"$NL$_l$NL"*) _why=" (Android-only collation)" ;; esac
+        case "$_l" in
+            "table "*)
+                _sn=""
+                while IFS= read -r _sl; do
+                    [ "${_sl#*"|"}" = "${_l#table }" ] && { _sn="${_sl%%"|"*}"; break; }
+                done << END_SRC2
+$_src
+END_SRC2
+                case "$_sn" in '' | *[!0-9]*) _sn="" ;; *) _sn=", $_sn rows" ;; esac
+                _mtab="${_mtab:+$_mtab, }${_l#table }$_why$_sn" ;;
+            *)
+                if [ -z "$_why" ]; then
+                    _ot=$(sq "$DB" "SELECT tbl_name FROM sqlite_master WHERE type || ' ' || name = $(qstr "$_l");")
+                    case "$NL$_new$NL" in
+                        *"${NL}table $_ot$NL"*) ;;
+                        *) [ -n "$_ot" ] && _why=" (its table $_ot is not in the copy)" ;;
+                    esac
+                fi
+                _mother="${_mother:+$_mother, }$_l$_why" ;;
+        esac
+    done << END_OLD
+$_old
+END_OLD
+    _lost=""
+    case "$NL$_new$NL" in
+        *"${NL}table lost_and_found$NL"*) _lost=$(sq "$DEST" "SELECT count(*) FROM lost_and_found;") ;;
+    esac
+
+    if [ -n "$_mtab" ]; then LOSS=1; warn "TABLES NOT IN THE COPY: $_mtab"; fi
+    [ -z "$_short" ] || warn "Rows missing: $_short"
+    if [ -n "$_lost" ]; then
+        LOSS=1
+        warn "$_lost row(s) could not be placed in their table; they are in the table lost_and_found"
+    fi
+    if [ -n "$_mother" ]; then LOSS=1; warn "Not in the copy: $_mother"; fi
+    if [ "$_wbad" -gt 0 ]; then
+        LOSS=1
+        warn "$_wbad statement(s) of the rebuild failed:"
+        printf '%s\n' "$_wmsg" | sed 's/^ */        /'
+    fi
+    if [ -n "$_uncounted" ]; then
+        LOSS=1
+        warn "Rows of these tables could not be counted in the source, so the copy cannot be compared: $_uncounted"
+    fi
+    [ "$CHECK_STATE" = "partial" ] && warn "$(partial_msg "Verification (integrity_check)")"
+    case "$_mtab$_mother" in
+        *"Android-only collation"*)
+            info "Objects that use LOCALIZED, UNICODE or PHONEBOOK cannot be built outside Android's framework. Recover the database of an Android system app only as a last resort." ;;
+    esac
+
+    if [ "$LOSS" = "1" ]; then
+        warn "INCOMPLETE or unverified copy -> $DEST - check the list above before you use it"
+        info "Keep the original file. To put the copy back: sqlite3-tool restore $DEST <database> (stop its app first)"
+        exit 2
+    fi
+    ok "Complete copy -> $DEST: every table, row, index, view and trigger of the source"
+    info "To put it back: sqlite3-tool restore $DEST <database> (stop its app first)"
+}
+
 # ── Build info ────────────────────────────────────────────────────────────────
 cmd_compile_options() {
     FILTER="$DB"
@@ -647,7 +824,7 @@ TMP=""
 SRC=""
 DEST=""
 on_exit() {
-    [ -n "$TMP" ] && rm -f "$TMP" "${TMP}-journal" "${TMP}-wal" "${TMP}-shm"
+    [ -n "$TMP" ] && rm -f "$TMP" "${TMP}-journal" "${TMP}-wal" "${TMP}-shm" "${TMP}.rerr" "${TMP}.werr"
     case "$CMD" in
         compile-options | version) ;;
         *) fix_sidecars "$DB" ${DEST:+"$DEST"} ;;
@@ -671,6 +848,7 @@ case "$CMD" in
     wal-checkpoint)  cmd_wal_checkpoint ;;
     backup)          cmd_backup ;;
     restore)         cmd_restore ;;
+    recover)         cmd_recover ;;
     compile-options) cmd_compile_options ;;
     version)         cmd_version ;;
     doctor)          cmd_doctor ;;

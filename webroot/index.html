@@ -472,9 +472,32 @@ EOF</pre>
 <span class="dot-cmd">.output</span> /data/local/tmp/out.txt    <span class="cm">-- redirect output to file</span>
 <span class="dot-cmd">.output</span> stdout                     <span class="cm">-- restore output to screen</span>
 <span class="dot-cmd">.read</span> /data/local/tmp/script.sql   <span class="cm">-- execute a SQL file</span>
+<span class="dot-cmd">.safe</span>                              <span class="cm">-- safe mode until exit: no .shell, .read, ATTACH or file writes</span>
+<span class="dot-cmd">.if</span> capable(<span class="str">'fts5'</span>)               <span class="cm">-- run the next lines only if the build has FTS5 (.else / .endif)</span>
 <span class="dot-cmd">.dump</span>                              <span class="cm">-- dump entire DB as SQL</span>
 <span class="dot-cmd">.quit</span>                              <span class="cm">-- exit the shell</span></pre>
         </div>
+
+        <div class="code-block">
+          <div class="code-header"><span class="code-label">Run a script you did not write - safe mode</span><div class="code-header-right"><div class="code-dots"><div class="code-dot"></div><div class="code-dot"></div><div class="code-dot"></div></div><button class="copy-btn" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div>
+          <pre><span class="cm"># -safe: the script cannot run shell commands, read other files,</span>
+<span class="cm"># attach databases or write files - only change the database you open.</span>
+<span class="cm"># The script stops at the first blocked command (exit code 1).</span>
+su -c '/system/bin/sqlite3 -safe /data/local/tmp/mydb.db' &lt; /sdcard/Download/script.sql</pre>
+        </div>
+        <div class="code-block">
+          <div class="code-header"><span class="code-label">Scripts that adapt to the build (.if / capable)</span><div class="code-header-right"><div class="code-dots"><div class="code-dot"></div><div class="code-dot"></div><div class="code-dot"></div></div><button class="copy-btn" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div>
+          <pre>su -c '/system/bin/sqlite3 /data/local/tmp/mydb.db' &lt;&lt;'EOF'
+<span class="dot-cmd">.if</span> capable(<span class="str">'fts5'</span>)
+<span class="kw">SELECT</span> <span class="str">'full-text search available'</span>;
+<span class="dot-cmd">.elseif</span> capable(<span class="str">'fts4'</span>)
+<span class="kw">SELECT</span> <span class="str">'FTS4 only'</span>;
+<span class="dot-cmd">.else</span>
+<span class="kw">SELECT</span> <span class="str">'no full-text search'</span>;
+<span class="dot-cmd">.endif</span>
+EOF</pre>
+        </div>
+        <p><code>capable(X)</code> is 1 when X is a compile option (<code>ENABLE_FTS5</code>), a module (<code>fts5</code>, <code>dbstat</code>), a function (<code>generate_series</code>) or a VFS of this build, else 0. <code>capable('unsafe')</code> is 0 in safe mode. It exists only in the <code>sqlite3</code> shell, not in apps.</p>
 
         <div class="code-block">
           <div class="code-header"><span class="code-label">Basic SQL</span><div class="code-header-right"><div class="code-dots"><div class="code-dot"></div><div class="code-dot"></div><div class="code-dot"></div></div><button class="copy-btn" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div>
@@ -710,7 +733,7 @@ su -c '/system/bin/sqldiff --vtab /data/local/tmp/db1.db /data/local/tmp/db2.db'
       <!-- 14 SQLITE3-DOCTOR -->
       <section id="tool-doctor">
         <div class="section-header"><span class="section-num">14</span><h2>sqlite3-doctor - Full Diagnostics</h2></div>
-        <p>Runs a comprehensive health check on any SQLite database file: integrity, WAL state, fragmentation, foreign keys and table stats. Some Android databases (contacts, call log, many app databases) have indexes on <code>LOCALIZED</code>, <code>UNICODE</code> or <code>PHONEBOOK</code>, collations that only Android's own SQLite library has. A whole-database check cannot run on those outside Android's framework, so the doctor then checks table by table, names the tables it could not check, and does not count that as a problem. A non-empty <code>-wal</code> file is shown as information: an app that keeps its database open reuses the WAL instead of shrinking it, so that is normal; only a WAL above 4 MB gets a warning. If a check cannot run - the database is locked or unreadable - it shows SQLite's error and counts it as a problem instead of reporting a pass. Exit code is 0 when healthy, 1 otherwise.</p>
+        <p>Runs a comprehensive health check on any SQLite database file: integrity, WAL state, fragmentation, foreign keys and table stats. Some Android databases (contacts, call log, many app databases) have indexes on <code>LOCALIZED</code>, <code>UNICODE</code> or <code>PHONEBOOK</code>, collations that only Android's own SQLite library has. A whole-database check cannot run on those outside Android's framework, so the doctor then checks table by table, names the tables it could not check, and does not count that as a problem. A non-empty <code>-wal</code> file is shown as information: an app that keeps its database open reuses the WAL instead of shrinking it, so that is normal; only a WAL above 4 MB gets a warning. If a check cannot run - the database is locked or unreadable - it shows SQLite's error and counts it as a problem instead of reporting a pass. <code>integrity_check</code> also finds surplus entries in a partial index, and <code>--quick</code> finds rows of a <code>WITHOUT ROWID</code> table that are out of key order. When only indexes are damaged, the doctor suggests <code>REINDEX</code>, which rebuilds them from the table data; for any other damage it points to <code>sqlite3-tool recover</code>. Exit code is 0 when healthy, 1 otherwise.</p>
 
         <div class="code-block">
           <div class="code-header"><span class="code-label">Usage</span><div class="code-header-right"><div class="code-dots"><div class="code-dot"></div><div class="code-dot"></div><div class="code-dot"></div></div><button class="copy-btn" onclick="copyCode(this)"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>COPY</button></div></div>
@@ -722,7 +745,7 @@ su -c '/system/bin/sqlite3-doctor --full /sdcard/big.db'                        
         <div class="code-block">
           <div class="code-header"><span class="code-label">Example output</span><div class="code-header-right"><div class="code-dots"><div class="code-dot"></div><div class="code-dot"></div><div class="code-dot"></div></div></div></div>
           <pre>────────────────────────────────────────
-  sqlite3-doctor v2.4
+  sqlite3-doctor v2.5
 ────────────────────────────────────────
 
 [ File ]
@@ -769,7 +792,7 @@ su -c '/system/bin/sqlite3-doctor --full /sdcard/big.db'                        
       <!-- 15 SQLITE3-TOOL -->
       <section id="tool-helper">
         <div class="section-header"><span class="section-num">15</span><h2>sqlite3-tool - Helper Commands</h2></div>
-        <p>17 ready-to-use commands for common maintenance, no SQL needed. Run them as <code>sqlite3-tool &lt;command&gt; &hellip;</code>. Every command waits up to 5 seconds on a busy database instead of failing with <code>database is locked</code>, refuses files that are not SQLite databases, ignores your own <code>.sqliterc</code>, and write commands show SQLite's own error message when something goes wrong.</p>
+        <p>18 ready-to-use commands for common maintenance, no SQL needed. Run them as <code>sqlite3-tool &lt;command&gt; &hellip;</code>. Every command waits up to 5 seconds on a busy database instead of failing with <code>database is locked</code>, refuses files that are not SQLite databases, ignores your own <code>.sqliterc</code>, and write commands show SQLite's own error message when something goes wrong.</p>
 
         <table class="flag-table" style="margin-bottom:14px">
           <tr><td class="flag-name">info &lt;db&gt;</td><td class="flag-desc">Quick summary: journal mode, page size, encoding, WAL size, table count.</td></tr>
@@ -786,6 +809,7 @@ su -c '/system/bin/sqlite3-doctor --full /sdcard/big.db'                        
           <tr><td class="flag-name">wal-checkpoint &lt;db&gt;</td><td class="flag-desc">Merge the WAL into the database and cut the <code>-wal</code> file to 0 bytes, also while an app has the database open. Warns when a read in progress kept it from finishing.</td></tr>
           <tr><td class="flag-name">backup &lt;db&gt; &lt;file or dir&gt;</td><td class="flag-desc">Online backup, checked with <code>integrity_check</code> before it replaces anything. A directory gets a file with the same name. Tables that need an Android-only collation are copied, and named as not verified.</td></tr>
           <tr><td class="flag-name">restore &lt;backup&gt; &lt;db&gt;</td><td class="flag-desc">Writes a backup back into a database through SQLite.</td></tr>
+          <tr><td class="flag-name">recover &lt;db&gt; &lt;new file&gt;</td><td class="flag-desc">Rescues what is still readable from a damaged database into a new file (SQLite's <code>.recover</code>), checked with <code>integrity_check</code>. The damaged file is only read, and an existing destination is never overwritten. Shows the rows of every table in the copy next to the source, and names every table, row, index, view or trigger that is not in the copy; rows that cannot be placed go to a <code>lost_and_found</code> table. Exit code 0 means a complete copy, 2 a copy that is incomplete or could not be compared in full, 1 that nothing was written.</td></tr>
           <tr><td class="flag-name">doctor &lt;db&gt;</td><td class="flag-desc">Runs <code>sqlite3-doctor</code>.</td></tr>
           <tr><td class="flag-name">compile-options [filter]</td><td class="flag-desc">How this <code>sqlite3</code> was built, e.g. <code>compile-options FTS</code>.</td></tr>
           <tr><td class="flag-name">version</td><td class="flag-desc">Tool, SQLite and binary versions.</td></tr>
@@ -811,10 +835,15 @@ su -c '/system/bin/sqlite3-tool info /data/local/tmp/mydb.db'
 su -c '/system/bin/sqlite3-tool tables /data/local/tmp/mydb.db'
 
 <span class="cm"># Where the space goes, table by table</span>
-su -c '/system/bin/sqlite3-tool diskused /data/local/tmp/mydb.db'</pre>
+su -c '/system/bin/sqlite3-tool diskused /data/local/tmp/mydb.db'
+
+<span class="cm"># Damaged database: rescue it into a new file, then put that back</span>
+su -c '/system/bin/sqlite3-tool recover /data/data/com.example/databases/app.db /sdcard/app_rescued.db'
+su -c '/system/bin/sqlite3-tool restore /sdcard/app_rescued.db /data/data/com.example/databases/app.db'</pre>
         </div>
 
         <div class="callout safe"><div class="callout-icon">🛡</div><div class="callout-text"><strong>Backup and restore go through SQLite, not <code>cp</code>.</strong> <code>backup</code> uses the online backup API (<code>.backup</code>): safe on a live database and it needs no write access to the source. It writes to a temporary file, checks it with <code>integrity_check</code>, and only then replaces the destination - a failed backup leaves your previous copy untouched, and giving the same file as source and destination is refused. <code>restore</code> uses <code>.restore</code>, which takes the proper locks and keeps the database file's owner and SELinux label, so the app can still open it afterwards.</div></div>
+        <div class="callout warn"><div class="callout-icon">⚠</div><div class="callout-text"><strong>A recovered copy can lack parts of the original.</strong> Rows on pages that are destroyed are gone, and a table or index that uses an Android-only collation (<code>LOCALIZED</code>, <code>UNICODE</code>, <code>PHONEBOOK</code>) cannot be rebuilt outside Android's framework - on <code>contacts2.db</code> that is the whole <code>raw_contacts</code> table. <code>recover</code> names everything that is missing and then exits with code 2. Recover the database of an Android system app only as a last resort, and keep the damaged file until the app works with the restored copy. The rebuild runs in safe mode, so content of the damaged file can never run commands.</div></div>
       </section>
 
       <!-- 16 VERIFY -->

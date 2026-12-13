@@ -3,7 +3,7 @@
 # Part of nikakvo/sqlite3-android-arm64-only
 # Usage: sqlite3-doctor [options] <database.db>
 
-VERSION="2.4"
+VERSION="2.5"
 
 SQLITE3="${SQLITE3_BIN:-/system/bin/sqlite3.real}"
 [ -x "$SQLITE3" ] || SQLITE3="${0%/*}/sqlite3.real"
@@ -104,8 +104,14 @@ sqc() {
                "$DB" "$1" 2>&1
 }
 
+# clean_err <text> - drop the shell's "Error in 6th command line argument: "
+# prefix: the argument number is internal to this script, not the user's.
+clean_err() {
+    printf '%s\n' "$1" | sed 's/^[A-Za-z ]*rror in [0-9][0-9]*[a-z][a-z] command line argument: //'
+}
+
 # Print a multi-line result indented, at most $2 lines.
-indent() { printf '%s\n' "$1" | grep -v '^$' | head -n "$2" | while IFS= read -r line; do printf "      %s\n" "$line"; done; }
+indent() { clean_err "$1" | grep -v '^$' | head -n "$2" | while IFS= read -r line; do printf "      %s\n" "$line"; done; }
 
 qident() { printf '"%s"' "$(printf '%s' "$1" | sed 's/"/""/g')"; }
 
@@ -117,16 +123,19 @@ qident() { printf '"%s"' "$(printf '%s' "$1" | sed 's/"/""/g')"; }
 # per table, so every other table is still counted and a failed one shows "?".
 row_counts() {
     _u=$(sq "SELECT group_concat('SELECT count(*), ' || quote(name) || ' FROM \"' || replace(name, '\"', '\"\"') || '\"', ' UNION ALL ') FROM (SELECT name FROM sqlite_master WHERE type='table' ORDER BY name);")
-    _c=""
-    [ -n "$_u" ] && _c=$(sq "$_u;")
-    if [ -n "$_c" ]; then
+    # The fast path counts only if it ran to the end: on a damaged database
+    # it prints the tables before the broken one and then fails, and 2.6
+    # took that partial output, so every later table showed "?".
+    _nt=$(sq "SELECT count(*) FROM sqlite_master WHERE type='table';")
+    if [ -n "$_u" ] && _c=$(sq "$_u;") && [ -n "$_c" ] \
+       && [ "$(printf '%s\n' "$_c" | wc -l | tr -d ' ')" = "$_nt" ]; then
         printf '%s\n' "$_c"
         return 0
     fi
     sq "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;" |
     while IFS= read -r _t; do
         [ -n "$_t" ] || continue
-        _n=$(sq "SELECT count(*) FROM $(qident "$_t");")
+        _n=$(sq "SELECT count(*) FROM $(qident "$_t");") || _n=""
         printf '%s|%s\n' "${_n:-?}" "$_t"
     done
 }
@@ -189,6 +198,7 @@ run_check() {
     CHECK_SKIP=""; CHECK_DONE=0; CHECK_ALL=0
     CHECK_OUT=$("$SQLITE3" -init /dev/null -cmd ".timeout $BUSY_MS" "$_cdb" "PRAGMA $_cp;" 2>&1)
     _crc=$?
+    CHECK_OUT=$(clean_err "$CHECK_OUT")
     if [ "$_crc" -eq 0 ]; then
         if [ "$CHECK_OUT" = "ok" ]; then CHECK_STATE=ok; else CHECK_STATE=fail; fi
         return 0
@@ -328,8 +338,16 @@ END_PRAGMAS
 # lock, so it is the one that shows whether the database is really usable.
 if [ -z "$PAGE_COUNT" ]; then
     fail "The database could not be read:"
-    indent "$(sqc "PRAGMA page_count;")" 5
-    sug "If it is locked, raise the wait time: SQLITE3_BUSY_MS=30000 sqlite3-doctor $DB"
+    _rd=$(sqc "PRAGMA page_count;")
+    indent "$_rd" 5
+    case "$_rd" in
+        *"locked"* | *"busy"*)
+            sug "It is locked; raise the wait time: SQLITE3_BUSY_MS=30000 sqlite3-doctor $DB" ;;
+        *"malformed"* | *"corrupt"*)
+            sug "To rescue what is still readable into a new file: sqlite3-tool recover $DB <new file>" ;;
+        *)
+            sug "If it is locked, raise the wait time: SQLITE3_BUSY_MS=30000 sqlite3-doctor $DB" ;;
+    esac
     exit 1
 fi
 
@@ -373,6 +391,21 @@ if [ -n "$FREELIST" ] && [ -n "$PAGE_COUNT" ] && [ "$PAGE_COUNT" -gt 0 ] 2>/dev/
     fi
 fi
 
+# index_only <check output> - true if every line is about an index only.
+index_only() {
+    _io=0
+    while IFS= read -r _il; do
+        [ -n "$_il" ] || continue
+        case "$_il" in
+            *"wrong # of entries in index "* | *" missing from index "* | *"non-unique entry in index "*) _io=1 ;;
+            *) return 1 ;;
+        esac
+    done << END_IO
+$1
+END_IO
+    [ "$_io" = "1" ]
+}
+
 # ── Integrity ─────────────────────────────────────────────────────────────────
 printf "\n${W}[ Integrity ]${N}\n"
 
@@ -397,7 +430,17 @@ case "$CHECK_STATE" in
     fail)
         CHECK_ISSUE=1
         fail "$CHECK_NAME FAILED:"
-        indent "$CHECK_OUT" 10 ;;
+        indent "$CHECK_OUT" 10
+        # Damage only in indexes (wrong entry count, missing or surplus rows,
+        # e.g. a partial index, found since SQLite 3.55.0): the table data is
+        # fine and REINDEX rebuilds the indexes from it. Anything else: rescue
+        # what is readable into a new file.
+        if index_only "$CHECK_OUT"; then
+            sug "Only indexes are affected; rebuilding them fixes it (stop the app that owns the database first):"
+            sug "su -c '/system/bin/sqlite3 $DB \"REINDEX;\"'"
+        else
+            sug "To rescue what is still readable into a new file: sqlite3-tool recover $DB <new file>"
+        fi ;;
     *)
         CHECK_ISSUE=1
         fail "$CHECK_NAME could not run:"

@@ -1,5 +1,24 @@
 # Changelog
 
+## SQLite 3.55.0
+
+### Changed
+- **SQLite 3.55.0** (from 3.54.1). Upstream fixed a large number of obscure bugs found with AI tools, added a limit on common table expressions (`SQLITE_LIMIT_CTES`) against hostile SQL, and made `LIKE`/`GLOB`, `integrity_check` and materialized CTEs faster. A partial index can now be a covering index. The compile options are unchanged.
+- **Stronger checks.** `integrity_check` now finds surplus entries in a partial index, and `quick_check` finds rows of a `WITHOUT ROWID` table that are out of key order. `sqlite3-doctor` and `sqlite3-tool integrity` report both.
+- **New in the shell:** `.safe` puts a session into safe mode (no `.shell`, `.read`, `ATTACH` or file writes until exit); `.if` / `.elseif` / `.else` / `.endif` together with the new `capable()` function let a script check what the build has; `.check` has new `--any`, `--not` and `--regexp` options, `-v` shows each passing check, and `--runtests` runs several test scripts and counts their failures. The script that `.recover` writes now starts with `.safe`.
+
+### Added
+- **`sqlite3-tool recover <db> <new file>`** rescues what is still readable from a damaged database into a new file (SQLite's `.recover`). The damaged file is only read, an existing destination is never overwritten, the rebuild runs in safe mode so content of the damaged file cannot run commands, and the result is checked with `integrity_check` before it is moved into place. It shows the rows of every table in the copy next to the source and names every table, row, index, view or trigger that is missing; a table or index that uses an Android-only collation (on `contacts2.db` the whole `raw_contacts` table) cannot be rebuilt. Exit code 0 means a complete copy, 2 an incomplete one (or one that could not be compared in full), 1 that nothing was written. Put the copy back with `sqlite3-tool restore`.
+- **`sqlite3-doctor` suggests a fix.** When only indexes are damaged it shows the `REINDEX` command that rebuilds them; for other damage, and for a database that cannot be read at all because it is malformed, it points to `sqlite3-tool recover`.
+
+### Fixed
+- **Row counts on a damaged database** (`sqlite3-tool tables`, the doctor's table list): the counts stopped at the first table that could not be read, so every table after it was missing or shown as unknown. Now only the damaged table is shown as `?` and every readable table is counted.
+- Error messages of `sqlite3-doctor` and `sqlite3-tool` showed the shell's internal "Error in 6th command line argument:" prefix; they now show only SQLite's message.
+- Help page: `.safe` and running a script you did not write in safe mode (it stops at the first blocked command), scripts that adapt to the build with `.if` and `capable()`, and the recover workflow.
+- sqlite3-tool v2.6, sqlite3-doctor v2.5, test suite v1.3 (57 more tests: the new SQLite features, `recover`, and the doctor's new findings).
+
+---
+
 ## SQLite 3.54.1 - r3
 
 ### Changed

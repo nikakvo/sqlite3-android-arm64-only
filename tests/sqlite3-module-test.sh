@@ -27,7 +27,7 @@
 #
 # Exit status: 0 if every test passed, 1 otherwise.
 
-SUITE_VERSION="1.2"
+SUITE_VERSION="1.3"
 MOD_ID="sqlite3-arm64-only"
 
 BIN_DIR="${BIN_DIR:-/system/bin}"
@@ -266,6 +266,75 @@ test_sqlite_3_54() {
         "$("$REAL" "$DU" "SELECT (SELECT integrity_check FROM pragma_integrity_check)||'|'||(SELECT count(*) FROM sqlite_schema);" 2>&1)"
 }
 
+test_sqlite_3_55() {
+    section "SQLite 3.55.0 features"
+    if ! at_least 3.55.0; then
+        skip "SQLite $SQLV is older than 3.55.0"
+        return 0
+    fi
+    # .if / .elseif / .else / .endif with capable(): scripts that adapt to
+    # what the build has (compile options, functions, modules, VFS).
+    printf '%s\n' ".if capable('fts5')" ".print fts5" ".else" ".print none" ".endif" \
+        ".if capable('nonsense')" ".print wrong" ".elseif capable('dbstat')" ".print dbstat" ".endif" > "$WORK/if.sql"
+    t_eq ".if / .elseif / .else with capable()" "fts5
+dbstat" "$("$REAL" -batch :memory: < "$WORK/if.sql" 2>&1)"
+    t_eq "capable(): options, modules, functions, unknown" "1|1|1|1|0" \
+        "$(q "SELECT capable('ENABLE_FTS5')||'|'||capable('fts5')||'|'||capable('dbstat')||'|'||capable('generate_series')||'|'||capable('nonsense');")"
+    t_eq "capable('unsafe') is 0 in safe mode" "1|0" \
+        "$(q "SELECT capable('unsafe');")|$("$REAL" -batch -safe :memory: "SELECT capable('unsafe');" 2>&1)"
+
+    # .safe: safe mode from inside a script, cannot be undone.
+    t_has ".safe blocks .shell" "safe mode" "$(q '.safe' '.shell echo x')"
+    t_has ".safe blocks ATTACH" "safe mode" "$(q '.safe' "ATTACH '$WORK/att.db' AS x;")"
+    t_eq  "... and nothing was created" "" "$(ls "$WORK/att.db" 2>/dev/null)"
+    t_eq  ".safe still allows normal SQL" "6" "$(q '.safe' 'SELECT 1+2+3;')"
+    R="$WORK/rec.db"
+    "$REAL" "$R" "CREATE TABLE t(x); INSERT INTO t VALUES(1);" >/dev/null 2>&1
+    t_eq ".recover output starts with .safe" ".safe" "$("$REAL" -batch -readonly "$R" .recover 2>/dev/null | grep -m 1 -x '\.safe')"
+
+    # Test scripts: .testcase / .check (new --regexp, --not), -v, --runtests.
+    printf '%s\n' ".testcase a1" "SELECT 'abc123';" ".check --regexp [0-9]+" \
+        ".testcase a2" "SELECT 'x';" ".check --not y" > "$WORK/ok.sql"
+    printf '%s\n' ".testcase b1" "SELECT 1;" ".check 2" > "$WORK/bad.sql"
+    t_eq ".check --regexp / --not pass (-v)" "2 tests run with 0 errors" \
+        "$("$REAL" -batch -v :memory: < "$WORK/ok.sql" 2>&1 | tail -n 1)"
+    t_rc ".check failure gives exit status 1" 1 sh -c "\"$REAL\" -batch :memory: < \"$WORK/bad.sql\""
+    OUT=$(cd "$WORK" && "$WRAP" --runtests ok.sql bad.sql 2>&1); RC=$?
+    t_eq "--runtests through the wrapper: exit status 1 (one failure)" "1" "$RC"
+    t_has "--runtests: per-script and total counts" "tests     3   errors     1   scripts     2" "$OUT"
+
+    # SQLITE_LIMIT_CTES, new limit against hostile SQL.
+    t_has ".limit lists ctes" "ctes" "$(q '.limit')"
+    t_has "a lowered ctes limit is enforced" "too many CTEs" \
+        "$(q '.limit ctes 1' 'WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b;')"
+
+    # Planner: a partial index can be a covering index.
+    t_has "partial index used as a covering index" "COVERING INDEX i" \
+        "$(q 'CREATE TABLE t(a,b,c); CREATE INDEX i ON t(a) WHERE b=5;' 'EXPLAIN QUERY PLAN SELECT a FROM t WHERE b=5 AND a>0;')"
+    t_eq "JSON5: keyword as an unquoted label" '{"Infinity":1}' "$(q "SELECT json('{Infinity:1}');")"
+    t_eq "printf('%#08x') counts 0x in the width" "0x0000ff" "$(q "SELECT printf('%#08x', 255);")"
+    t_has "RENAME COLUMN refuses a column in a USING join" "appears in a USING clause" \
+        "$(q 'CREATE TABLE t(id,x); CREATE TABLE u(id,y); CREATE VIEW v AS SELECT x FROM t JOIN u USING(id);' 'ALTER TABLE t RENAME COLUMN id TO k;')"
+
+    # Stronger checks. A partial index whose WHERE clause was changed in the
+    # schema holds rows it should not: 3.54 called that "ok".
+    PI="$WORK/partial-index.db"
+    rm -f "$PI"
+    "$REAL" "$PI" "CREATE TABLE t(a); INSERT INTO t SELECT value FROM generate_series(1,10); CREATE INDEX i ON t(a) WHERE a>5;" \
+        ".dbconfig defensive off" "PRAGMA writable_schema=ON;" \
+        "UPDATE sqlite_master SET sql = replace(sql, 'a>5', 'a>8') WHERE name = 'i';" >/dev/null 2>&1
+    t_has "integrity_check finds surplus entries in a partial index" "wrong # of entries in index i" \
+        "$("$REAL" "$PI" 'PRAGMA integrity_check;' 2>&1)"
+    # A WITHOUT ROWID table whose key collation was changed: rows out of order.
+    WR="$WORK/without-rowid.db"
+    rm -f "$WR"
+    "$REAL" "$WR" "CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO w VALUES('B',1),('a',2),('C',3);" \
+        ".dbconfig defensive off" "PRAGMA writable_schema=ON;" \
+        "UPDATE sqlite_master SET sql = replace(sql, 'k TEXT PRIMARY KEY', 'k TEXT COLLATE NOCASE PRIMARY KEY') WHERE name = 'w';" >/dev/null 2>&1
+    t_has "quick_check finds out-of-order WITHOUT ROWID keys" "not in PRIMARY KEY order" \
+        "$("$REAL" "$WR" 'PRAGMA quick_check;' 2>&1)"
+}
+
 test_heavy() {
     section "Workload"
     H="$WORK/heavy.db"
@@ -463,6 +532,76 @@ test_tool() {
     t_eq  "restored content is back" "100" "$("$REAL" "$T" 'SELECT count(*) FROM plain;' 2>&1)"
     t_rc  "restore refuses backup = destination" 1 "$TOOL" restore "$T" "$T"
 
+    # recover: rescue a damaged database into a new file.
+    RB="$WORK/recover-src.db"
+    rm -f "$RB"
+    "$REAL" "$RB" "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t(x) SELECT randomblob(300) FROM generate_series(1,2000); CREATE INDEX t_x ON t(x);" \
+        "CREATE TABLE keep(v); INSERT INTO keep VALUES('a'),('b');" >/dev/null 2>&1
+    cp "$RB" "$WORK/recover-orig.db"
+    # Overwrite pages 4 and 5 with garbage: part of t is lost, keep is not.
+    dd if=/dev/urandom of="$RB" bs=4096 seek=3 count=2 conv=notrunc 2>/dev/null
+    t_eq  "recover setup: the copy is damaged" "yes" "$([ "$("$REAL" "$RB" 'PRAGMA integrity_check;' 2>&1)" != "ok" ] && echo yes)"
+    SUM=$(cksum < "$RB")
+    OUT=$("$TOOL" recover "$RB" "$WORK/recovered.db" 2>&1); RC=$?
+    t_eq  "recover of a damaged db: exit status 2 (copy written, not proven complete)" "2" "$RC"
+    t_has "recover lists the rescued tables" "keep" "$OUT"
+    t_has "... and says the copy is not proven complete" "INCOMPLETE or unverified copy" "$OUT"
+    t_eq  "recovered copy passes integrity_check" "ok" "$("$REAL" "$WORK/recovered.db" 'PRAGMA integrity_check;' 2>&1)"
+    t_eq  "recovered copy: undamaged table complete" "a,b" "$("$REAL" "$WORK/recovered.db" "SELECT group_concat(v) FROM keep;" 2>&1)"
+    N=$("$REAL" "$WORK/recovered.db" 'SELECT count(*) FROM t;' 2>&1)
+    t_eq  "recovered copy: most of the damaged table (${N} of 2000 rows)" "yes" "$([ "${N:-0}" -gt 1500 ] 2>/dev/null && echo yes)"
+    t_eq  "recover leaves the source untouched" "$SUM" "$(cksum < "$RB")"
+    t_rc  "recover refuses an existing destination" 1 "$TOOL" recover "$RB" "$WORK/recovered.db"
+    t_rc  "recover refuses source = destination" 1 "$TOOL" recover "$RB" "$RB"
+    : > "$WORK/empty-r.db"
+    t_rc  "recover refuses an empty file" 1 "$TOOL" recover "$WORK/empty-r.db" "$WORK/empty-r-out.db"
+    t_rc  "restore the recovered copy over the damaged one" 0 "$TOOL" restore "$WORK/recovered.db" "$RB"
+    t_eq  "... the database is healthy again" "ok" "$("$REAL" "$RB" 'PRAGMA integrity_check;' 2>&1)"
+    # A healthy database: complete copy, exit 0, indexes/views/triggers kept.
+    RH="$WORK/recover-healthy.db"
+    rm -f "$RH"
+    "$REAL" "$RH" "PRAGMA foreign_keys=OFF; CREATE TABLE a(id INTEGER PRIMARY KEY, v); CREATE TABLE b(x REFERENCES a(id)); INSERT INTO a VALUES(1,'x'); INSERT INTO b VALUES(1),(1); CREATE INDEX bi ON b(x); CREATE VIEW vv AS SELECT * FROM b; CREATE TRIGGER tr AFTER INSERT ON a BEGIN SELECT 1; END;" >/dev/null 2>&1
+    OUT=$("$TOOL" recover "$RH" "$WORK/recover-healthy-out.db" 2>&1); RC=$?
+    t_eq  "recover of a healthy db: exit status 0" "0" "$RC"
+    t_has "... says Complete copy" "Complete copy" "$OUT"
+    t_eq  "... schema identical" "$("$REAL" "$RH" .schema 2>&1)" "$("$REAL" "$WORK/recover-healthy-out.db" .schema 2>&1)"
+    # Foreign keys: this build has them on by default, and the .recover script
+    # switches them off only inside its transaction, where that does nothing.
+    # Children of a parent that is missing (AOSP: data -> mimetype) or that
+    # cannot be rebuilt (contacts2: raw_contacts, PHONEBOOK) were all dropped.
+    RF="$WORK/recover-fk.db"
+    rm -f "$RF"
+    "$REAL" "$RF" "PRAGMA foreign_keys=OFF; CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id), m REFERENCES missing(x)); INSERT INTO p VALUES(1,'a'),(2,'b'); INSERT INTO c VALUES(1,1,7),(2,2,8),(3,1,9);" >/dev/null 2>&1
+    OUT=$("$TOOL" recover "$RF" "$WORK/recover-fk-out.db" 2>&1); RC=$?
+    t_eq  "recover: foreign key to a missing table, all rows kept (exit 0)" "0|3" "$RC|$("$REAL" "$WORK/recover-fk-out.db" 'SELECT count(*) FROM c;' 2>&1)"
+    # The parent table uses an Android-only collation, so it cannot be rebuilt:
+    # its children must still be kept, and the lost table named, exit 2.
+    "$REAL" "$RF" ".dbconfig defensive off" "PRAGMA writable_schema=ON;" \
+        "UPDATE sqlite_master SET sql = replace(sql, 'name TEXT', 'name TEXT COLLATE PHONEBOOK') WHERE name = 'p';" >/dev/null 2>&1
+    OUT=$("$TOOL" recover "$RF" "$WORK/recover-fk2-out.db" 2>&1); RC=$?
+    t_eq  "recover: parent table cannot be rebuilt -> exit 2" "2" "$RC"
+    t_eq  "... its child rows are all kept" "3" "$("$REAL" "$WORK/recover-fk2-out.db" 'SELECT count(*) FROM c;' 2>&1)"
+    t_has "... and the lost table is named with its rows" "TABLES NOT IN THE COPY: p (Android-only collation), 2 rows" "$OUT"
+    # Row counts on a damaged database: only the broken table is "?". The
+    # fast UNION ALL count printed the tables before the broken one and then
+    # failed; 2.6 took that partial result, so later tables were "?" or gone.
+    RA="$WORK/recover-abc.db"
+    rm -f "$RA"
+    "$REAL" "$RA" "CREATE TABLE a(x); CREATE TABLE b(x); CREATE TABLE c(x); INSERT INTO a SELECT value FROM generate_series(1,10); INSERT INTO b SELECT randomblob(500) FROM generate_series(1,100); INSERT INTO c SELECT value FROM generate_series(1,7);" >/dev/null 2>&1
+    # b's root page is page 3: overwrite it.
+    dd if=/dev/urandom of="$RA" bs=4096 seek=2 count=1 conv=notrunc 2>/dev/null
+    OUT=$("$TOOL" tables "$RA" 2>&1)
+    t_eq  "tables on a damaged db: every table listed, only the broken one ?" "a 10|b ?|c 7" \
+        "$(printf '%s\n' "$OUT" | awk '$NF == "rows" {printf "%s%s %s", sep, $1, $2; sep="|"}')"
+    OUT=$("$TOOL" recover "$RA" "$WORK/recover-abc-out.db" 2>&1); RC=$?
+    t_eq  "recover: SOURCE counted for the readable tables after the broken one" "c 7 7" \
+        "$(printf '%s\n' "$OUT" | awk '$1 == "c" {print $1, $2, $3}')"
+    t_has "... and only the broken table is uncountable" "could not be counted in the source, so the copy cannot be compared: b" "$OUT"
+    t_eq  "... exit 2" "2" "$RC"
+    OUT=$("$DOC" --full "$RA" 2>&1)
+    t_eq  "doctor row counts on the damaged db: c still counted" "1" "$(printf '%s\n' "$OUT" | grep -c '^    - c  *7 rows$')"
+    t_eq  "no recover temporary files left behind" "" "$(find "$WORK" -name '*.sqlite3-tool-*')"
+
     printf 'this is not a database, just some text\n' > "$WORK/text.db"
     t_rc  "refuses a non-SQLite file" 1 "$TOOL" info "$WORK/text.db"
     t_rc  "missing file" 1 "$TOOL" info "$WORK/missing.db"
@@ -534,6 +673,42 @@ test_doctor() {
     OUT=$("$DOC" "$C" 2>&1); RC=$?
     t_eq  "corrupt database -> exit 1" "1" "$RC"
     t_has "... integrity_check FAILED reported" "FAILED" "$OUT"
+    t_has "... and points to sqlite3-tool recover" "sqlite3-tool recover" "$OUT"
+    if at_least 3.55.0; then
+        # Surplus entries in a partial index: only the index is wrong, so the
+        # doctor suggests REINDEX, and REINDEX really fixes it.
+        PI="$WORK/doc-partial.db"
+        rm -f "$PI"
+        "$REAL" "$PI" "CREATE TABLE t(a); INSERT INTO t SELECT value FROM generate_series(1,10); CREATE INDEX i ON t(a) WHERE a>5;" \
+            ".dbconfig defensive off" "PRAGMA writable_schema=ON;" \
+            "UPDATE sqlite_master SET sql = replace(sql, 'a>5', 'a>8') WHERE name = 'i';" >/dev/null 2>&1
+        OUT=$("$DOC" "$PI" 2>&1); RC=$?
+        t_eq  "partial index with surplus entries -> exit 1" "1" "$RC"
+        t_has "... the index is named" "wrong # of entries in index i" "$OUT"
+        t_has "... REINDEX suggested" "REINDEX" "$OUT"
+        "$WRAP" "$PI" 'REINDEX;' >/dev/null 2>&1
+        t_rc  "... after REINDEX -> exit 0" 0 "$DOC" "$PI"
+        WR="$WORK/doc-without-rowid.db"
+        rm -f "$WR"
+        "$REAL" "$WR" "CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO w VALUES('B',1),('a',2),('C',3);" \
+            ".dbconfig defensive off" "PRAGMA writable_schema=ON;" \
+            "UPDATE sqlite_master SET sql = replace(sql, 'k TEXT PRIMARY KEY', 'k TEXT COLLATE NOCASE PRIMARY KEY') WHERE name = 'w';" >/dev/null 2>&1
+        OUT=$("$DOC" --quick "$WR" 2>&1); RC=$?
+        t_eq  "--quick: WITHOUT ROWID keys out of order -> exit 1" "1" "$RC"
+        t_has "... reported" "not in PRIMARY KEY order" "$OUT"
+    fi
+
+    # Page 1 damaged: no query works. The message must not carry the shell's
+    # internal "Error in 6th command line argument:" prefix (2.4 showed it).
+    MS="$WORK/malformed.db"
+    rm -f "$MS"
+    "$REAL" "$MS" "CREATE TABLE t(x); INSERT INTO t VALUES(1);" >/dev/null 2>&1
+    printf 'XXXXXXXXXXXXXXXXXXXXXXXX' | dd of="$MS" bs=1 seek=100 conv=notrunc 2>/dev/null
+    OUT=$("$DOC" "$MS" 2>&1); RC=$?
+    t_eq  "unreadable (malformed) database -> exit 1" "1" "$RC"
+    t_has "... SQLite's error shown" "malformed" "$OUT"
+    t_eq  "... without the internal argument number" "" "$(printf '%s\n' "$OUT" | grep 'command line argument')"
+    t_has "... and points to sqlite3-tool recover" "sqlite3-tool recover" "$OUT"
 
     printf 'not a db' > "$WORK/text2.db"
     t_rc  "non-SQLite file -> exit 1" 1 "$DOC" "$WORK/text2.db"
@@ -647,6 +822,7 @@ main() {
     test_defaults
     test_features
     test_sqlite_3_54
+    test_sqlite_3_55
     test_heavy
     test_wrapper
     test_sqldiff

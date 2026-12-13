@@ -74,7 +74,7 @@ Applied to every connection, including ones made with `.open`:
 | `sqlite3` | wrapper: sets `busy_timeout` and a RAM-scaled `mmap_size`, then runs `sqlite3.real` |
 | `sqlite3.real` | the compiled binary - rebuilt from each upstream SQLite release |
 | `sqldiff` | official SQLite tool - diff two databases |
-| `sqlite3-tool` | 17 helper commands for inspection and maintenance |
+| `sqlite3-tool` | 18 helper commands for inspection and maintenance |
 | `sqlite3-doctor` | full diagnostic, exits non-zero on problems |
 
 ### sqlite3-tool
@@ -82,7 +82,7 @@ Applied to every connection, including ones made with `.open`:
 ```
 Inspect:   info · tables · indexes · schema · size · biggest · diskused · doctor
 Maintain:  integrity · vacuum · analyze · optimize · wal-checkpoint
-Data:      backup · restore
+Data:      backup · restore · recover
 Build:     compile-options · version
 ```
 
@@ -91,10 +91,11 @@ su -c '/system/bin/sqlite3-tool info /data/data/com.example/databases/app.db'
 su -c '/system/bin/sqlite3-tool backup /data/data/com.example/databases/app.db /sdcard/app.db'
 su -c '/system/bin/sqlite3-tool biggest /sdcard/big.db 10'
 su -c '/system/bin/sqlite3-tool diskused /sdcard/big.db'
+su -c '/system/bin/sqlite3-tool recover /sdcard/broken.db /sdcard/rescued.db'
 su -c '/system/bin/sqlite3-tool compile-options WORKER'
 ```
 
-`backup` and `restore` go through SQLite's online backup API, not `cp`: safe on a live database, no write access needed to the source, owner and SELinux label preserved, verified with `integrity_check` before the destination is replaced - a failed backup leaves the previous copy untouched. `biggest` is a quick top-N list of the largest tables and indexes via `dbstat`. `diskused` prints SQLite's full space report (`.diskused`, which replaced the deprecated `sqlite3_analyzer`): payload, metadata, unused space, fragmentation and overflow pages per table and index. It opens the database read-only, so it is safe on a database an app is using.
+`backup` and `restore` go through SQLite's online backup API, not `cp`: safe on a live database, no write access needed to the source, owner and SELinux label preserved, verified with `integrity_check` before the destination is replaced - a failed backup leaves the previous copy untouched. `biggest` is a quick top-N list of the largest tables and indexes via `dbstat`. `diskused` prints SQLite's full space report (`.diskused`, which replaced the deprecated `sqlite3_analyzer`): payload, metadata, unused space, fragmentation and overflow pages per table and index. It opens the database read-only, so it is safe on a database an app is using. `recover` rescues what is still readable from a damaged database into a new file with SQLite's `.recover`: the damaged file is only read, an existing destination is never overwritten, the rebuild runs in safe mode and the result is checked with `integrity_check`; it shows the rows of every table in the copy next to the source and names every table, row, index, view or trigger that is not in the copy. A table or index that uses an Android-only collation cannot be rebuilt (on `contacts2.db` the whole `raw_contacts` table), so recover a system app's database only as a last resort. Exit code 0: complete copy; 2: incomplete or not fully comparable; 1: nothing written.
 
 Every command waits up to 5 s on a busy database, refuses files that are not SQLite databases, and shows SQLite's own error when a write fails. Environment: `SQLITE3_BIN`, `SQLITE3_BUSY_MS` (default 5000), `NO_COLOR`.
 
@@ -104,7 +105,7 @@ Every command waits up to 5 s on a busy database, refuses files that are not SQL
 su -c '/system/bin/sqlite3-doctor [--quick|--full] <database.db>'
 ```
 
-Header validation, WAL state (a non-empty `-wal` of a database in use is normal; only one above 4 MB is warned about), page and freelist analysis, `integrity_check`, `foreign_key_check` and per-table row counts. On a database with Android-only collations (`LOCALIZED`, `UNICODE`, `PHONEBOOK`) the check runs table by table and names the tables it could not check. A check that cannot run - locked or unreadable database - is reported with SQLite's error and counted as a problem rather than passed over. Row counts are skipped above 256 MB unless `--full`; `--quick` runs `quick_check` instead of `integrity_check` and skips row counts. Exits 1 on problems, so it works in scripts.
+Header validation, WAL state (a non-empty `-wal` of a database in use is normal; only one above 4 MB is warned about), page and freelist analysis, `integrity_check`, `foreign_key_check` and per-table row counts. On a database with Android-only collations (`LOCALIZED`, `UNICODE`, `PHONEBOOK`) the check runs table by table and names the tables it could not check. A check that cannot run - locked or unreadable database - is reported with SQLite's error and counted as a problem rather than passed over. Row counts are skipped above 256 MB unless `--full`; `--quick` runs `quick_check` instead of `integrity_check` and skips row counts. When only indexes are damaged it suggests `REINDEX`; for other damage it points to `sqlite3-tool recover`. Exits 1 on problems, so it works in scripts.
 
 ---
 
@@ -193,7 +194,7 @@ Nothing is written to `android-module/` until the staged binaries pass every che
 - **ELF**, both binaries: AArch64, PIE, BIND_NOW, RELRO, stripped, 16 KB aligned segments, no libraries besides `libc.so`, `libm.so`, `libdl.so`.
 - **Functional test**: the same sources and SQLite flags built for the host and run through FTS5, FTS4, R-Tree, Geopoly, JSON, math, percentile, dbstat, double-quoted strings, `DELETE … LIMIT` and `sqldiff`.
 
-- **Module test suite**: `tests/sqlite3-module-test.sh` run against that host build through the module's own wrapper, `sqlite3-tool` and `sqlite3-doctor` (238 tests). Needs `--module`, `--install DIR`, or the scripts next to `build.sh`.
+- **Module test suite**: `tests/sqlite3-module-test.sh` run against that host build through the module's own wrapper, `sqlite3-tool` and `sqlite3-doctor` (295 tests). Needs `--module`, `--install DIR`, or the scripts next to `build.sh`.
 
 It then writes `SHA256SUMS` and `BUILDINFO` (SQLite source ID, NDK revision, API level, defines).
 
