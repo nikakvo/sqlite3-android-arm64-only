@@ -1,6 +1,6 @@
 {
-  "version": "v3.54.1-r3",
-  "versionCode": 13,
-  "zipUrl": "https://github.com/nikakvo/sqlite3-android-arm64-only/releases/download/v3.54.1-r3/sqlite3-arm64-only-v3.54.1-r3.zip",
+  "version": "v3.55.0",
+  "versionCode": 14,
+  "zipUrl": "https://github.com/nikakvo/sqlite3-android-arm64-only/releases/download/v3.55.0/sqlite3-arm64-only-v3.55.0.zip",
   "changelog": "https://raw.githubusercontent.com/nikakvo/sqlite3-android-arm64-only/main/CHANGELOG.md"
 }
